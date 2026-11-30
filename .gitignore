@@ -25,3 +25,4 @@ Thumbs.db
 *.tmp
 *.swp
 __pycache__/
+swing-portfolio.json.bak_*
