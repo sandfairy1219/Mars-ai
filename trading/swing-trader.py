@@ -73,6 +73,26 @@ def load_learned_params():
         "char_bonus": 1.0,          # 종목 특성 가산 (독립형·역상관형 = 섹터와 따로 노는 종목, 0~2)
         "peer_bonus": 2,            # 동종업계(피어) 상대강도 가산 상한 (0~2)
         "flow_size_mult": 0.6,      # 흐름 트랙(펀더멘털 미달 모멘텀) 포지션 크기 배수
+        # ── 주봉 레이어 + 코어 트랙 (2026-11-12, sp: "중기 흐름은 주봉으로 본다 · 지수 동반 하락은 기다린다") ──
+        # 일봉 점수표는 '추세 위 눌림'만 보상해서 주봉 하단 눌림(QQQ형 셋업)은 3~4점에 머문다.
+        # 코어 트랙은 점수표 밖에서 그 셋업을 직접 매수한다 — 장기보유·무손절(재난 스톱만).
+        "weekly_layer": True,          # 지수 주봉 BB·12주선을 국면 판정에 사용
+        "wbb_dip_bonus": 0.10,         # 지수 주봉 BB 하단 근접 = 역추세 매수 기회 → 공격도 가산 (0~0.3)
+        "wbb_hot_penalty": 0.05,       # 지수 주봉 BB 상단 근접 = 과열 → 공격도 감산 (0~0.3)
+        "core_track": True,            # 코어 트랙 사용
+        "core_wbb_max_pct": 25.0,      # 주봉 BB 위치(%) 이하면 코어 후보 (0=하단, 100=상단)
+        "core_ma60_min_pct": -9.0,     # 일봉 60일선 대비 이 % 이상이어야 코어 후보
+                                       # (실측: QQQ 주봉 BB하단 터치 10회의 60일선 이격 중앙값 -7.6%,
+                                       #  범위 -5.0~-16.1% → -9면 통상 셋업 8/10 포착, 추세 붕괴는 배제)
+        "core_rel_min_pct": -10.0,     # 지수 대비 20일 초과수익 하한(%p) — 개별악재 필터
+        "core_quality_min": 5,         # 코어 최소 퀄리티 (ETF·측정불가 면제)
+        "core_size_mult": 0.7,         # 코어 포지션 크기 배수
+        "core_max_positions": 3,       # 코어 트랙 최대 보유 수
+        "core_catastrophe_stop_pct": 15.0,  # 코어 재난 스톱(가격 손절 아님 — 논문 무효화 보조선)
+        "core_target_mult": 2.0,       # 코어 목표 배수 (기본 목표 × 2 = 큰 승자를 일찍 자르지 않는다)
+        # ── 실적 이벤트 절반 규칙 ──
+        "event_half_days": 5,          # 실적 D-N 이내면
+        "event_half_mult": 0.5,        # 신규 진입 사이즈 × 이 배수 (갭 리스크 절반)
     }
     try:
         if os.path.exists(PARAMS_PATH):
@@ -323,7 +343,9 @@ def apply_long_term(portfolio, alloc):
     try:
         if "long_term_tickers" not in (alloc or {}):
             return [p["ticker"] for p in portfolio["positions"] if p.get("long_term")]
-        want = {str(t).upper() for t in (alloc.get("long_term_tickers") or [])}
+        wish = {str(t).upper() for t in (alloc.get("long_term_tickers") or [])}
+        # 코어 트랙 포지션은 AI 목록과 무관하게 장기보유 유지 (코어 규칙이 소유)
+        want = wish | {p["ticker"].upper() for p in portfolio["positions"] if p.get("lane") == "core"}
         today = datetime.datetime.utcnow().strftime("%Y-%m-%d")
         for p in portfolio["positions"]:
             if p["ticker"].upper() in want and not p.get("long_term"):
@@ -1557,6 +1579,262 @@ def calc_atr(prices, period=14):
         trs.append(abs(prices[i] - prices[i-1]))
     return sum(trs[-period:]) / period
 
+
+# ─── 주봉 레이어 (2026-11-12, sp: "난 중기적인 흐름 볼 때 주봉을 주로 본다") ───
+def _weekly_closes(prices):
+    """일봉 종가 → 주봉 종가 (최신 주가 마지막 5거래일 묶음이 되도록 뒤에서부터 묶음)."""
+    if not prices:
+        return []
+    out, i = [], len(prices)
+    while i - 5 >= 0:
+        out.append(prices[i - 1])
+        i -= 5
+    return list(reversed(out))
+
+
+def weekly_bb(prices, n=20, k=2.0):
+    """주봉 볼린저 밴드 + 밴드 내 위치(pos: 0=하단, 100=상단) + 12주선."""
+    wk = _weekly_closes(prices)
+    if len(wk) < n:
+        return None
+    w = wk[-n:]
+    mid = sum(w) / n
+    sd = (sum((x - mid) ** 2 for x in w) / n) ** 0.5
+    lo, hi = mid - k * sd, mid + k * sd
+    last = wk[-1]
+    pos = ((last - lo) / (hi - lo) * 100) if hi > lo else 50.0
+    ma12 = (sum(wk[-12:]) / 12) if len(wk) >= 12 else None
+    return {"last": round(last, 2), "mid": round(mid, 2), "lower": round(lo, 2),
+            "upper": round(hi, 2), "pos": round(pos, 1),
+            "ma12w": round(ma12, 2) if ma12 else None,
+            "ext12w": round((last / ma12 - 1) * 100, 1) if ma12 else None}
+
+
+# ─── 실적 임박 판정 (이벤트 절반 규칙) ───
+_EARN_DAYS_CACHE = {}
+
+
+_WEEKLY_CACHE_PATH = os.path.expanduser("~/.hermes/scripts/.weekly_cache.json")
+_WEEKLY_CACHE = None
+_WEEKLY_LOCK = None
+try:
+    import threading as _th
+    _WEEKLY_LOCK = _th.Lock()
+except Exception:
+    _WEEKLY_LOCK = None
+
+
+def fetch_long_closes(ticker):
+    """2년 일봉 종가 (주봉 BB 20주·60/200일선 계산용).
+
+    스캔 본체는 range=3mo(약 63봉)만 받으므로 주봉 20주와 200일선이 계산되지 않는다.
+    코어 판정에만 2년 데이터를 쓰고, 종목별 하루 1회 디스크 캐시한다(.weekly_cache.json).
+    """
+    key = str(ticker).upper()
+    today = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    global _WEEKLY_CACHE
+    if _WEEKLY_CACHE is None:
+        try:
+            with open(_WEEKLY_CACHE_PATH) as f:
+                _WEEKLY_CACHE = json.load(f)
+        except Exception:
+            _WEEKLY_CACHE = {}
+    hit = _WEEKLY_CACHE.get(key)
+    if hit and hit.get("date") == today and hit.get("prices"):
+        return hit["prices"]
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+           f"?interval=1d&range=2y")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        result = data["chart"]["result"][0]
+        closes = [c for c in result["indicators"]["quote"][0]["close"] if c is not None]
+    except Exception as e:
+        _soft("2년 데이터", e)
+        return None
+    if len(closes) < 120:
+        return None
+    _WEEKLY_CACHE[key] = {"date": today, "prices": closes}
+    try:
+        if _WEEKLY_LOCK:
+            with _WEEKLY_LOCK:
+                with open(_WEEKLY_CACHE_PATH, "w") as f:
+                    json.dump(_WEEKLY_CACHE, f)
+        else:
+            with open(_WEEKLY_CACHE_PATH, "w") as f:
+                json.dump(_WEEKLY_CACHE, f)
+    except Exception as e:
+        _soft("주봉 캐시 저장", e)
+    return closes
+
+
+
+# ── 지수 기준가(벤치마크) 날짜 정합 (2026-11-30) ─────────────────────────────
+# 사고: 첫 실행이 UTC 새벽(美 장 개장 전)이면 '가격'은 직전 거래일 종가인데 '날짜'는 오늘(UTC)로
+# 기록돼 기준가가 하루 밀렸다. 실측: SPY 기준가 741.75(=06-12 종가)에 날짜 06-15 → SPY -3.51%가
+# -1.41%로 표시되어 초과수익이 1.8%p 과소 보고됐다. 날짜가 붙은 종가로 기록하고 자기치유한다.
+_INDEX_HIST = {}
+_INDEX_HIST_PATH = os.path.expanduser("~/.hermes/scripts/.index_hist_cache.json")
+
+
+def _index_hist(ticker):
+    """지수 일봉 (날짜 문자열 + 종가), range=2y. 하루 1회 디스크 캐시(.index_hist_cache.json)."""
+    key = str(ticker).upper()
+    if key in _INDEX_HIST:
+        return _INDEX_HIST[key]
+    day_s = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    try:
+        with open(_INDEX_HIST_PATH) as f:
+            disk = json.load(f)
+    except Exception:
+        disk = {}
+    ent = disk.get(key)
+    if ent and ent.get("fetched") == day_s and ent.get("d"):
+        _INDEX_HIST[key] = ent
+        return ent
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{key}?interval=1d&range=2y"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        res = data["chart"]["result"][0]
+        ts = res.get("timestamp") or []
+        closes = (res["indicators"]["quote"][0].get("close") or [])
+        d, c = [], []
+        for i, t in enumerate(ts):
+            v = closes[i] if i < len(closes) else None
+            if v is None:
+                continue
+            d.append(datetime.datetime.utcfromtimestamp(t).strftime("%Y-%m-%d"))
+            c.append(round(float(v), 2))
+        if not d:
+            raise ValueError("지수 일봉 비어있음")
+    except Exception as e:
+        _soft("지수 일봉", e)
+        if ent:
+            _INDEX_HIST[key] = ent
+            return ent
+        return None
+    ent = {"fetched": day_s, "d": d, "c": c}
+    _INDEX_HIST[key] = ent
+    disk[key] = ent
+    try:
+        tmp = _INDEX_HIST_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(disk, f)
+        os.replace(tmp, _INDEX_HIST_PATH)
+    except Exception as e:
+        _soft("지수 캐시 저장", e)
+    return ent
+
+
+def index_close_on(ticker, day=None):
+    """day(YYYY-MM-DD) 이하 마지막 거래일의 (날짜, 종가). day 없으면 오늘까지."""
+    import bisect
+    h = _index_hist(ticker)
+    if not h or not h.get("d"):
+        return None, None
+    day = day or datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    i = bisect.bisect_right(h["d"], day) - 1
+    if i < 0:
+        return None, None
+    return h["d"][i], h["c"][i]
+
+
+def earnings_in_days(ticker):
+    """다음 실적일까지 남은 일수 (없으면 None). yfinance calendar 12시간 캐시."""
+    key = str(ticker).upper()
+    hit = _EARN_DAYS_CACHE.get(key)
+    if hit and time.time() - hit[0] < 43200:
+        return hit[1]
+    days = None
+    try:
+        import yfinance as yf
+        import datetime as _dt
+        cal = yf.Ticker(key).calendar
+        if isinstance(cal, dict):
+            el = cal.get("Earnings Date")
+            v = el[0] if isinstance(el, (list, tuple)) and el else el
+            if isinstance(v, _dt.date):
+                days = (v - _dt.date.today()).days
+    except Exception:
+        days = None
+    _EARN_DAYS_CACHE[key] = (time.time(), days)
+    return days
+
+
+def core_signal(ticker, prices, tax=None, P=None, quality=None, rel20=None, check_quality=True):
+    """코어 트랙 후보 판정 — 주봉 눌림 역추세 매수 (sp 철학의 코드화).
+
+    조건(전부 충족):
+      ① 주봉 BB 위치 ≤ core_wbb_max_pct (하단 근접 = 눌림)
+      ② 일봉 60일선 대비 ≥ core_ma60_min_pct (추세 훼손 아님)
+      ③ 200일선 위 (ETF는 면제) — '검증된 대형주, 장기 추세 유지'
+      ④ 지수 대비 20일 초과수익 ≥ core_rel_min_pct — '개별악재' 필터
+         (지수도 같이 빠진 건 기다린다 / 혼자 빠진 건 사지 않는다)
+      ⑤ 퀄리티 ≥ core_quality_min (ETF·측정불가는 면제 — 데이터 부재로 배제하지 않음)
+    """
+    P = P or params()
+    if not prices or len(prices) < 50:
+        return None
+    # 주봉 20주 BB + 200일선은 3개월 데이터로 계산 불가 → 코어 판정용 2년 데이터 사용
+    lp = prices
+    if len(lp) < 250:
+        lp = fetch_long_closes(ticker) or prices
+    if not lp or len(lp) < 120:
+        return None
+    w = weekly_bb(lp)
+    if not w:
+        return None
+    px = lp[-1]
+    ma60 = calc_ma(lp, 60)
+    ma200 = calc_ma(lp, 200)
+    if ma60 is None:
+        return None
+    ext60 = (px / ma60 - 1) * 100
+    if rel20 is None and len(prices) >= 21:
+        rel20 = (prices[-1] / prices[-21] - 1) * 100 - (_BENCH_20D or 0.0)
+    is_etf = (tax or {}).get("instrument") == "ETF"
+    reasons, ok = [], True
+
+    def _fail(msg):
+        nonlocal ok
+        ok = False
+        reasons.append(msg)
+
+    def _num(k, default):
+        try:
+            return float(P.get(k, default))
+        except (TypeError, ValueError):
+            return default
+
+    _wmax = _num("core_wbb_max_pct", 25.0)
+    if w["pos"] > _wmax:
+        _fail(f"주봉 BB {w['pos']:.0f}% > {_wmax:g}%")
+    _m60 = _num("core_ma60_min_pct", -5.0)
+    if ext60 < _m60:
+        _fail(f"60일선 {ext60:+.1f}% < {_m60:g}%")
+    if not is_etf and not (ma200 and px > ma200):
+        _fail("200일선 아래(장기 추세 훼손)")
+    _relmin = _num("core_rel_min_pct", -10.0)
+    if rel20 is not None and rel20 < _relmin:
+        _fail(f"지수대비 {rel20:+.1f}%p(개별악재)")
+    if check_quality and not is_etf:
+        try:
+            _qmin = int(P.get("core_quality_min", 5) or 0)
+        except (TypeError, ValueError):
+            _qmin = 5
+        qs = (quality or {}).get("score")
+        qm = (quality or {}).get("measured") or 0
+        if _qmin > 0 and qm > 0 and (qs or 0) < _qmin:
+            _fail(f"퀄리티 {qs}/{qm} < {_qmin}")
+    return {"ok": ok, "w_bb_pos": w["pos"], "w_bb_lower": w["lower"], "w_bb_upper": w["upper"],
+            "w_ma12w": w["ma12w"], "ext_ma60": round(ext60, 1),
+            "rel_20d": None if rel20 is None else round(rel20, 1),
+            "reasons": ([] if ok else reasons)}
+
+
 # 상대강도 기준값(S&P 500 20일 수익률). main()이 market_context 직후 세팅한다.
 _BENCH_20D = 0.0
 
@@ -1697,6 +1975,22 @@ def market_aggression(ctx, news_sentiment=None):
         breadth -= 0.05
     score += breadth
 
+    # ── 주봉 국면 (2026-11-12, sp: "중기 흐름은 주봉") ──
+    # 지수 주봉 BB 하단 근접 = 역추세 매수 기회(공격도 소폭 가산),
+    # 상단 근접 = 과열(감산). 일봉 5d/20d만 보면 이 국면이 안 잡힌다.
+    if P.get("weekly_layer", True):
+        _qw = qqq.get("w_bb_pos")
+        if _qw is not None:
+            try:
+                _wd = max(0.0, min(0.3, float(P.get("wbb_dip_bonus", 0.10))))
+                _wh = max(0.0, min(0.3, float(P.get("wbb_hot_penalty", 0.05))))
+            except (TypeError, ValueError):
+                _wd, _wh = 0.10, 0.05
+            if _qw <= 20:
+                score += _wd
+            elif _qw >= 95:
+                score -= _wh
+
     # 뉴스 센티먼트 반영
     if news_sentiment is not None:
         sent = news_sentiment.get("sentiment_score", 0.0)
@@ -1733,6 +2027,17 @@ def market_context():
                          "hi20_gap": round((price / _hi20 - 1) * 100, 2) if _hi20 else None,
                          "above_ma50": (price > _ma50) if _ma50 else None,
                          "above_ma200": (price > _ma200) if _ma200 else None}
+            # ── 주봉 국면 (2026-11-12) — 지수도 주봉으로 중기 흐름을 본다 ──
+            try:
+                _lp = prices if len(prices) >= 250 else (fetch_long_closes(t) or prices)
+                _w = weekly_bb(_lp) if _lp else None
+                if _w:
+                    ctx[name].update({"w_bb_pos": _w["pos"], "w_bb_lower": _w["lower"],
+                                      "w_bb_upper": _w["upper"], "w_ma12w": _w["ma12w"],
+                                      "w_ext12w": _w["ext12w"]})
+            except Exception as _e:
+                _soft("주봉 국면", _e)
+
         else:
             ctx[name] = {"price": None, "5d": None, "20d": None, "ma50": None}
         time.sleep(0.2)
@@ -1763,7 +2068,21 @@ def _scan_one(ticker):
         _cb = 1.0
     if _ch and _ch.get("label") in ("독립형", "역상관형") and _cb > 0:
         lscore += int(round(_cb))
-    if lscore < P.get("min_candidate_score", 4):
+    _tax = _tax0
+    _rel20 = None
+    if len(prices) >= 21:
+        _rel20 = round((prices[-1] - prices[-21]) / prices[-21] * 100 - (_BENCH_20D or 0.0), 2)
+    # ── 코어 트랙 1차 판정 (2026-11-12) — 네트워크 없음(주봉 BB·60/200일선·상대강도만) ──
+    _core_pre = None
+    try:
+        # 값싼 사전 필터: 최근 20일 눌림이 없으면 주봉 하단도 없다 (2년 fetch 생략)
+        _pull = ((prices[-1] / prices[-21] - 1) * 100) if len(prices) >= 21 else 0.0
+        if P.get("core_track", True) and _pull <= -1.5:
+            _core_pre = core_signal(ticker, prices, _tax0, P, rel20=_rel20, check_quality=False)
+    except Exception as _e:
+        _soft("코어 판정", _e)
+    # 후보 스크린: 점수 미달이어도 코어 판정을 통과하면 살린다 (주봉 눌림은 일봉 점수표 밖)
+    if lscore < P.get("min_candidate_score", 4) and not (_core_pre or {}).get("ok"):
         return None
     # 프리마켓/애프터마켓이면 라이브 가격으로 진입가 결정 (지표는 일봉 유지)
     if _is_premarket_or_afterhours():
@@ -1774,10 +2093,6 @@ def _scan_one(ticker):
     price = round(ref_price, 2)
     if price < P.get("price_min", 2.0):
         return None
-    _tax = resolve_taxonomy(ticker)
-    _rel20 = None
-    if len(prices) >= 21:
-        _rel20 = round((prices[-1] - prices[-21]) / prices[-21] * 100 - (_BENCH_20D or 0.0), 2)
     # 퀄리티 스크린 (캐시 히트가 대부분 — 첫 실행만 네트워크)
     _q = None
     if quality_report is not None and _tax.get("instrument") != "ETF":
@@ -1785,6 +2100,15 @@ def _scan_one(ticker):
             _q = quality_report(ticker, sector=_tax["sector"])
         except Exception:
             _q = None
+    # 코어 판정 최종 (퀄리티 포함) — 퀄리티 미달로 뒤집히면 점수 미달 후보는 탈락
+    _core = _core_pre
+    if (_core_pre or {}).get("ok"):
+        try:
+            _core = core_signal(ticker, prices, _tax, P, quality=_q, rel20=_rel20)
+        except Exception as _e:
+            _soft("코어 판정(품질)", _e)
+    if not (_core or {}).get("ok") and lscore < P.get("min_candidate_score", 4):
+        return None
     return {
         "ticker": ticker, "sector": _tax["sector"], "industry": _tax["industry"],
         "price": price, "rsi": round(rsi, 1),
@@ -1799,6 +2123,7 @@ def _scan_one(ticker):
         "quality": None if not _q else {"score": _q.get("score"), "measured": _q.get("measured")},
         "raw_score": raw_lscore,
         "character": _ch,
+        "core": _core,
     }
 
 def _bump(c, key, val):
@@ -1915,7 +2240,10 @@ def ai_apply_exits(portfolio, today, max_exits=3):
         _maxpos = int(params().get("max_positions", MAX_POSITIONS))
     except (TypeError, ValueError):
         _maxpos = MAX_POSITIONS
-    _book = len([p for p in portfolio["positions"] if not p.get("long_term")])
+    # 슬롯 판정은 '실제 보유 수' 기준 — long_term(및 코어)도 슬롯을 차지한다.
+    # (2026-11-16 수정: long_term을 빼고 세던 버그로 10/10 만석인데도 '여유 4개'로 오판 →
+    #  AI 청산 지시가 1개월간 100% 보류됐다. 코어 트랙 진입 자리가 안 생기던 원인.)
+    _book = len(portfolio["positions"])
     _full = _book >= _maxpos
     closed, keep, held_back = [], [], []
     for pos in portfolio["positions"]:
@@ -2215,7 +2543,8 @@ def enter_positions(portfolio, candidates, today, aggression=0.5, max_new_overri
                 continue
         
         # ── 눌림 대기(지정가) — 과열 확장주는 고점 추격 대신 MA20까지 기다린다 ──
-        if _dip_wait:
+        # 코어 후보는 이미 주봉 눌림이라 대기 대상이 아니다 (즉시 매수)
+        if _dip_wait and not (c.get("core") or {}).get("ok"):
             try:
                 _ma20 = float(c.get("ma20") or 0)
                 _px = float(c.get("price") or 0)
@@ -2239,6 +2568,17 @@ def enter_positions(portfolio, candidates, today, aggression=0.5, max_new_overri
 
         sec = c["sector"]
         tier = CAP_TIER.get(c["ticker"], "large")
+
+        # 코어 트랙 보유 상한 — 코어는 스윙 슬롯과 별도 정책(장기보유)으로 관리한다
+        if bool((c.get("core") or {}).get("ok")):
+            try:
+                _core_cap = max(0, int(P.get("core_max_positions", 3) or 3))
+            except (TypeError, ValueError):
+                _core_cap = 3
+            _core_now = sum(1 for p in portfolio["positions"] if p.get("lane") == "core")
+            if _core_now >= _core_cap:
+                skipped.add(c["ticker"])
+                continue
         
         # ─── Position size (학습 배수 반영) ───
         base = DEFAULT_BASE_POSITION * (0.3 + aggression * 0.8) * P.get("base_position_mult", 1.0)  # $3K ~ $11K × 배수
@@ -2253,12 +2593,27 @@ def enter_positions(portfolio, candidates, today, aggression=0.5, max_new_overri
         size = base * tier_mult
         if c.get("flow_track"):
             size *= flow_size_mult      # 흐름 트랙은 기본 0.6배 (펀더멘털 미달)
+        # ── 코어 트랙 (2026-11-12) — 장기보유·무손절 철학: 사이즈는 줄이고 시간을 준다 ──
+        _is_core = bool((c.get("core") or {}).get("ok"))
+        if _is_core:
+            try:
+                _cm = max(0.1, min(1.5, float(P.get("core_size_mult", 0.7))))
+            except (TypeError, ValueError):
+                _cm = 0.7
+            size *= _cm
+
         
         # Dynamic stop / target (사이즈 캡에 필요하므로 먼저 계산)
         base_stop = {"large": 0.05, "mid": 0.07, "small": 0.10}[tier]
         base_tgt = {"large": 0.10, "mid": 0.12, "small": 0.15}[tier]
         stop_pct = base_stop * (0.8 + aggression * 0.5) * P.get("stop_mult", 1.0)   # 0.8x ~ 1.3x × 학습배수
         tgt_pct = base_tgt * (0.8 + aggression * 0.6) * P.get("target_mult", 1.0)    # 0.8x ~ 1.4x × 학습배수
+        if _is_core:
+            # 코어는 스윙 스톱이 아니라 '재난 스톱' + 큰 목표 (sp: "어지간하면 손절 안 하고 기다린다")
+            stop_pct = _pnum("core_catastrophe_stop_pct", 15.0, 5.0, 40.0) / 100.0
+            tgt_pct = base_tgt * (0.8 + aggression * 0.6) * P.get("target_mult", 1.0) \
+                * _pnum("core_target_mult", 2.0, 0.5, 5.0)
+
 
         # 리스크 기반 사이징 (실전 원칙): 손절 시 잃는 금액 ≤ 자산의 risk_per_trade_pct
         _sp_frac = max(0.005, float(stop_pct))
@@ -2273,6 +2628,18 @@ def enter_positions(portfolio, candidates, today, aggression=0.5, max_new_overri
         # Enforce dynamic minimum cash
         if portfolio["cash"] - size < min_cash:
             size = portfolio["cash"] - min_cash
+
+        # ── 실적 이벤트 절반 규칙 (2026-11-12, sp: "갭 리스크는 절반만") ──
+        try:
+            _ehd = int(P.get("event_half_days", 5) or 0)
+            if _ehd > 0 and size > 0:
+                _ev = earnings_in_days(c["ticker"])
+                if _ev is not None and 0 <= _ev <= _ehd:
+                    _em = _pnum("event_half_mult", 0.5, 0.1, 1.0)
+                    size *= _em
+                    print(f"[실적 절반] {c['ticker']} D-{_ev} → 사이즈 ×{_em:g}")
+        except Exception as _e:
+            _soft("실적 절반", _e)
 
         if size < min_size:
             skipped.add(c["ticker"])          # 사이즈 미달 → 재선택 금지
@@ -2315,8 +2682,24 @@ def enter_positions(portfolio, candidates, today, aggression=0.5, max_new_overri
                 "invalidation": f"스톱 ${stop} 이탈 / 목표 ${target} 도달 / 업종 틸트 소멸",
             },
         }
+        if _is_core:
+            _cs = c.get("core") or {}
+            pos["lane"] = "core"
+            pos["long_term"] = True
+            pos["long_term_since"] = today
+            pos["core"] = {"w_bb_pos": _cs.get("w_bb_pos"), "w_bb_lower": _cs.get("w_bb_lower"),
+                           "ext_ma60": _cs.get("ext_ma60"), "rel_20d": _cs.get("rel_20d"),
+                           "entry_atr_pct": c.get("atr_pct")}
+            pos["thesis"]["lane"] = "core"
+            pos["thesis"]["why"] = (f"코어(주봉 눌림) · 주봉BB {_cs.get('w_bb_pos')}% "
+                                    f"· 60일선 {_cs.get('ext_ma60')}% "
+                                    f"· 지수대비 {_cs.get('rel_20d')}%p "
+                                    f"· {sec} · 퀄리티 {(c.get('quality') or {}).get('score', '?')}")
+            pos["thesis"]["invalidation"] = (f"재난 스톱 ${stop}(-{stop_pct*100:.0f}%) · 200일선 이탈 "
+                                             f"· 논문 훼손(퀄리티·상대강도 붕괴)")
         portfolio["positions"].append(pos)
         portfolio["cash"] -= shares * entry
+
         sector_counts[sec] = sector_counts.get(sec, 0) + 1
         _ia = c.get("industry") or "Unknown"
         industry_counts[_ia] = industry_counts.get(_ia, 0) + 1
@@ -2446,6 +2829,22 @@ def build_message(scan_type, ctx, summary, positions, watchlist, closed, entered
         lines.append("")
         lines.append("**📈 지수 (지수 우선 판단)**")
         lines.extend(_rows)
+        # 주봉 국면 — 중기 흐름은 주봉으로 본다 (2026-11-12)
+        try:
+            _wk_rows = []
+            for _nm in ("Nasdaq 100", "S&P 500"):
+                _d = ctx.get(_nm) or {}
+                if _d.get("w_bb_pos") is None:
+                    continue
+                _p = _d["w_bb_pos"]
+                _wt = ("🟢 하단 근접(역추세 매수 기회)" if _p <= 20 else
+                       "🟡 밴드 중단" if _p < 80 else "🔴 상단 근접(과열)")
+                _wk_rows.append(f"• {_nm} 주봉: BB **{_p:.0f}%** (하단 ${_d.get('w_bb_lower')}) "
+                                f"· 12주선 {_d.get('w_ext12w')}% → {_wt}")
+            if _wk_rows:
+                lines.extend(_wk_rows)
+        except Exception as _e:
+            _soft("주봉 리포트", _e)
         # 폭 판정 — 동일가중 vs 시총가중
         _sp, _rsp, _iwm = ctx.get("S&P 500") or {}, ctx.get("S&P 500 (동일가중)") or {}, ctx.get("Russell 2000") or {}
         if _sp.get("20d") is not None and _rsp.get("20d") is not None:
@@ -2614,6 +3013,34 @@ def build_message(scan_type, ctx, summary, positions, watchlist, closed, entered
         lines.append("• 📌 **눌림 대기(지정가)**: " + " · ".join(
             f"{o['ticker']} ≤ ${float(o.get('limit', 0)):,.2f}" for o in _pend[:8]))
     lines.append(f"• 🎚️ **후보 스크린(AI 조정가)**: 후보점수≥{P.get('min_candidate_score',4)} · 최소포지션 ${float(P.get('min_position_size',3000)):,.0f} · 업종≤{P.get('industry_limit',2)} · 퀄리티≥{P.get('quality_min',0) or '게이트 없음'}")
+    # 🧱 코어 트랙 (주봉 눌림 역추세 매수, 2026-11-12 sp 철학) — 점수표 밖 별도 트랙
+    try:
+        if P.get("core_track", True):
+            _cw = watchlist or []
+            _core_c = [w for w in _cw if (w.get("core") or {}).get("ok")]
+            _core_held = [p for p in (positions or []) if p.get("lane") == "core"]
+            _cwp = P.get("core_wbb_max_pct", 25)
+            _cm6 = P.get("core_ma60_min_pct", -5)
+            _crl = P.get("core_rel_min_pct", -10)
+            _cap = P.get("core_max_positions", 3)
+            _txt = (f"• 🧱 **코어 트랙**: 조건 주봉BB≤{_cwp}% · 60일선≥{_cm6}% · 200일선 위 "
+                    f"· 지수대비≥{_crl}%p · 퀄리티≥{P.get('core_quality_min',5)} | "
+                    f"보유 {len(_core_held)}/{_cap}")
+            if _core_c:
+                _txt += " | 후보 " + ", ".join(
+                    f"{w['ticker']}(BB{(w.get('core') or {}).get('w_bb_pos')}%"
+                    f"·60일{(w.get('core') or {}).get('ext_ma60')}%)" for w in _core_c[:6])
+            else:
+                _txt += " | 후보 없음"
+            lines.append(_txt)
+            if _core_held:
+                lines.append("   · 코어 보유: " + " · ".join(
+                    f"{p['ticker']} {p['entry_price']}→{p.get('current_price')} "
+                    f"(재난스톱 ${p.get('stop_price')})" for p in _core_held))
+    except Exception as _e:
+        _soft("코어 트랙 라인", _e)
+    lines.append(f"• 📅 **실적 절반 규칙**: 실적 D-{P.get('event_half_days',5)} 이내 신규 진입은 사이즈 ×{P.get('event_half_mult',0.5):g}")
+
     _qm2 = [p for p in (positions or []) if p.get("quality") is not None]
     if _qm2:
         _avgq = sum(p["quality"] for p in _qm2) / len(_qm2)
@@ -2953,37 +3380,31 @@ def main():
         # 실적 일정 정답지 (LLM 오독 방지 — 리포트에 직접 주입)
         _earn_ctx = _earnings_calendar_context()
         
-        # SPY benchmark tracking (set baseline on first run)
-        spy_price = ctx.get("S&P 500", {}).get("price")
-        if spy_price:
-            portfolio["spy_current_price"] = spy_price
-            if not portfolio.get("spy_baseline_price"):
-                portfolio["spy_baseline_price"] = spy_price
-                portfolio["spy_baseline_date"] = today
-        
-        # Nasdaq benchmark tracking
-        nasdaq_price = ctx.get("Nasdaq 100", {}).get("price")
-        if nasdaq_price:
-            portfolio["nasdaq_current_price"] = nasdaq_price
-            if not portfolio.get("nasdaq_baseline_price"):
-                portfolio["nasdaq_baseline_price"] = nasdaq_price
-                portfolio["nasdaq_baseline_date"] = today
-        
-        # Dow Jones benchmark tracking
-        dia_price = ctx.get("Dow Jones", {}).get("price")
-        if dia_price:
-            portfolio["dia_current_price"] = dia_price
-            if not portfolio.get("dia_baseline_price"):
-                portfolio["dia_baseline_price"] = dia_price
-                portfolio["dia_baseline_date"] = today
-        
-        # Russell 2000 benchmark tracking
-        iwm_price = ctx.get("Russell 2000", {}).get("price")
-        if iwm_price:
-            portfolio["iwm_current_price"] = iwm_price
-            if not portfolio.get("iwm_baseline_price"):
-                portfolio["iwm_baseline_price"] = iwm_price
-                portfolio["iwm_baseline_date"] = today
+        # ── 벤치마크 기준가: 날짜가 붙은 종가로 기록 + 자기치유 (2026-11-30) ──
+        # 모든 지수를 '포트 시작일(spy_baseline_date)' 종가 기준으로 정렬한다.
+        # 과거 사고: UTC 새벽 실행 시 가격=직전 거래일 종가인데 날짜=오늘로 기록 → 기준가 하루 밀림.
+        _anchor = portfolio.get("spy_baseline_date")
+        if not _anchor:
+            _d0, _c0 = index_close_on("SPY")
+            _anchor = _d0 or today
+        for _k, _name, _tk in (("spy", "S&P 500", "SPY"), ("nasdaq", "Nasdaq 100", "QQQ"),
+                               ("dia", "Dow Jones", "DIA"), ("iwm", "Russell 2000", "IWM")):
+            _px = ctx.get(_name, {}).get("price")
+            if _px:
+                portfolio[f"{_k}_current_price"] = _px
+            _bd, _bc = index_close_on(_tk, _anchor)
+            if _bc:
+                _old = portfolio.get(f"{_k}_baseline_price")
+                if _old and abs(float(_old) - float(_bc)) > 0.005:
+                    # 기준가가 어긋나 있던 경우 기록을 남긴다(리포트 ·_note 감사용)
+                    portfolio.setdefault("_baseline_fix", {})[_k] = {
+                        "date": portfolio.get(f"{_k}_baseline_date"), "old": _old, "new": _bc,
+                        "fixed_at": today}
+                portfolio[f"{_k}_baseline_price"] = round(float(_bc), 2)
+                portfolio[f"{_k}_baseline_date"] = _bd
+            elif _px and not portfolio.get(f"{_k}_baseline_price"):
+                portfolio[f"{_k}_baseline_price"] = _px
+                portfolio[f"{_k}_baseline_date"] = today
         
         # ── 판단용 컨텍스트 모드: 매매·전체 스캔·저장 없이 리포트만 출력하고 종료 ──
         if CONTEXT_ONLY:
@@ -3101,7 +3522,8 @@ def main():
         # For after_hours and regular_1, try to enter new positions from watchlist
         entered = []
         if scan_type in ("after_hours", "regular_1"):
-            candidates = [w for w in watchlist if w.get("score", 0) >= params().get("score_min", 5)]
+            candidates = [w for w in watchlist if w.get("score", 0) >= params().get("score_min", 5)
+                          or (w.get("core") or {}).get("ok")]
             # 눌림 대기 주문 체결 → 남은 틱 예산으로 신규 진입
             _dip_fills = process_dip_orders(portfolio, watchlist, today)
             _b = params().get("max_new_per_tick")

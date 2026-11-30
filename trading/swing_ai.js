@@ -60,6 +60,21 @@ const CLAMPS = {
   dip_limit_pad_pct: [0, 5],       // 지정가 = MA20 × (1+pad%)
   dip_ttl_days: [1, 15],           // 대기 유효일
   dip_max_pending: [1, 20],        // 동시 대기 수
+  // ─── 주봉 레이어 + 코어 트랙 (2026-11-12, sp: "주봉으로 중기 흐름 · 지수 동반 하락은 기다린다") ───
+  weekly_layer: [0, 1],
+  wbb_dip_bonus: [0, 0.3],          // 지수 주봉 BB 하단 근접 → 공격도 가산
+  wbb_hot_penalty: [0, 0.3],        // 지수 주봉 BB 상단 근접 → 공격도 감산
+  core_track: [0, 1],
+  core_wbb_max_pct: [0, 60],        // 코어 후보 주봉 BB 위치 상한(%)
+  core_ma60_min_pct: [-20, 3],      // 코어 후보 60일선 이격 하한(%, 예: -5)
+  core_rel_min_pct: [-25, 5],       // 지수 대비 20일 초과수익 하한(%p) — 개별악재 필터
+  core_quality_min: [0, 7],
+  core_size_mult: [0.2, 1.5],
+  core_max_positions: [0, 6],
+  core_catastrophe_stop_pct: [5, 40],  // 코어 재난 스톱(가격 손절 아님)
+  core_target_mult: [0.5, 5.0],
+  event_half_days: [0, 20],         // 실적 D-N 이내면
+  event_half_mult: [0.1, 1.0],      // 사이즈 배수
 };
 
 // ─── 래칫 브레이크 설정 ───
@@ -79,12 +94,23 @@ const LLM_KNOBS = new Set([
   'sector_limit', 'max_positions', 'min_cash_pct', 'cap_min_mid', 'cap_min_small',
   'max_new_per_tick', 'min_position_size', 'min_candidate_score', 'industry_limit', 'quality_min',
   'flow_size_mult', 'char_bonus', 'peer_bonus',
+  // 주봉 레이어 + 코어 트랙 + 실적 절반 (2026-11-12) — 구조가 아니라 '선택·리스크' 노브
+  'weekly_layer', 'wbb_dip_bonus', 'wbb_hot_penalty',
+  'core_track', 'core_wbb_max_pct', 'core_ma60_min_pct', 'core_rel_min_pct',
+  'core_quality_min', 'core_size_mult', 'core_max_positions',
+  'core_catastrophe_stop_pct', 'core_target_mult',
+  'event_half_days', 'event_half_mult',
 ]);
 // 브레이크(하루 변동 제한)는 주간학습과 소유권이 겹치는 노브에만 건다.
 // LLM 전용 배분 노브는 CLAMPS 범위 안에서 자유롭게 움직인다 (래칫 사고는 구조 파라미터에서 났다).
 const NO_BRAKE = new Set(['sector_limit', 'max_positions', 'min_cash_pct', 'cap_min_mid', 'cap_min_small',
   'max_new_per_tick', 'min_position_size', 'min_candidate_score', 'industry_limit', 'quality_min',
-  'flow_size_mult', 'char_bonus', 'peer_bonus']);
+  'flow_size_mult', 'char_bonus', 'peer_bonus',
+  'weekly_layer', 'wbb_dip_bonus', 'wbb_hot_penalty',
+  'core_track', 'core_wbb_max_pct', 'core_ma60_min_pct', 'core_rel_min_pct',
+  'core_quality_min', 'core_size_mult', 'core_max_positions',
+  'core_catastrophe_stop_pct', 'core_target_mult',
+  'event_half_days', 'event_half_mult']);
 
 function apiKey() {
   if (process.env.OPENCODEGO_API_KEY) return process.env.OPENCODEGO_API_KEY;
@@ -396,6 +422,31 @@ Computer Hardware, Communication Equipment, Banks - Diversified, Oil & Gas E&P, 
   섹터 ETF 1개가 아니라 **실제 동종업계 종목들과 교차 비교**한 결과다.
 · min_candidate_score (0~8, 기본 4) — 워치리스트에 올릴 최소 점수(후보 스크린). 낮추면 후보가 늘고,
   올리면 상위만 본다. 남용하면 스캔이 무거워지니 근거가 있을 때만.
+
+[주봉 레이어 · 코어 트랙 · 실적 절반 (2026-11-12 도입)]
+sp의 투자 철학을 코드로 옮긴 계층이다. 일봉 점수표는 '추세 위 눌림'만 보상하므로
+지수·대형주가 주봉 볼린저 하단까지 밀린 역추세 셋업(예: 2026-11 QQQ)은 점수 3~4에 머물러
+구조적으로 매수되지 않았다. 코어 트랙은 그 셋업을 점수표 밖에서 직접 산다.
+· weekly_layer (0/1, 기본 1) — 지수 주봉 BB·12주선을 국면 판정에 쓴다. 끄면 아래 두 노브 무효.
+· wbb_dip_bonus (0~0.3, 기본 0.10) — QQQ 주봉 BB 위치가 20% 이하(하단 근접)면 공격도 가산.
+  실측: QQQ 주봉 BB 하단 터치 5년 9회 → +8주 평균 +14.5%(승률 100%), +12주 +18.4%.
+· wbb_hot_penalty (0~0.3, 기본 0.05) — QQQ 주봉 BB 95% 이상(상단 과열)이면 공격도 감산.
+· core_track (0/1, 기본 1) — 코어 트랙 사용 여부.
+· core_wbb_max_pct (0~60, 기본 25) — 주봉 BB 위치가 이 % 이하일 때만 코어 후보.
+· core_ma60_min_pct (-20~3, 기본 -9) — 일봉 60일선 대비 이 % 이상이어야 후보(추세 훼손 아님).
+  실측: QQQ 주봉 BB하단 터치 10회의 60일선 이격은 -5.0~-16.1%(중앙 -7.6%)였다. -9면 통상 셋업을
+  잡고, -13% 이하 급락(추세 붕괴)은 걸러진다. 좁히면 진입 창이 며칠로 줄어 놓치기 쉽다.
+· core_rel_min_pct (-25~5, 기본 -10) — 지수 대비 20일 초과수익 하한(%p). 이보다 더 빠졌으면
+  '개별악재'로 보고 코어 제외(예: NVDA -24.7% vs 반도체 -19% / QQQ -7% → 상대 -15%p대이면 제외).
+· core_quality_min (0~7, 기본 5) — 코어 최소 퀄리티(ETF·측정불가 면제).
+· core_size_mult (0.2~1.5, 기본 0.7) — 코어 포지션 크기 배수. 무손절 대신 사이즈로 리스크를 줄인다.
+· core_max_positions (0~6, 기본 3) — 코어 최대 보유 수(스윙 슬롯과 별도 정책).
+· core_catastrophe_stop_pct (5~40, 기본 15) — 코어 '재난 스톱'. 스윙 손절이 아니라 논문 무효화 보조선.
+· core_target_mult (0.5~5, 기본 2.0) — 코어 목표 배수(기본 목표 × N). 큰 승자를 일찍 자르지 않는다.
+· event_half_days (0~20, 기본 5) — 실적 D-N 이내면
+· event_half_mult (0.1~1.0, 기본 0.5) — 신규 진입 사이즈에 이 배수를 곱한다(실적 갭 리스크 절반).
+  실적 일정은 리포트 [실적 일정] 섹션이 정답지다 — 뉴스로 추측하지 말고 그 표만 쓴다.
+
 그리고 alloc 블록으로 후보 점수에 직접 개입할 수 있다:
 · sector_tilt — {"Technology": 2, "Utilities": -1} 처럼 섹터 점수 가감(-3~+3)
 · industry_tilt — {"Semiconductors": 2, "Software - Infrastructure": 1, "Banks - Diversified": -1}
@@ -461,7 +512,7 @@ Computer Hardware, Communication Equipment, Banks - Diversified, Oil & Gas E&P, 
 1) "🤖 AI 판단:" 섹션 — 핵심 요약, 동의/반대, 리스크 체크 (한국어 반말). [성과 지표] 수치를 최소 1회 인용.
 2) 마지막에 \`\`\`json 블록으로 결정 (키 이름 정확히 "params"):
 \`\`\`json
-{"params": {"aggression_bias": <float>, "base_position_mult": <float>, "vix_floor": <float>, "vix_ceiling": <float>, "sector_limit": <int>, "max_positions": <int>, "min_cash_pct": <float|null>, "cap_min_mid": <int>, "cap_min_small": <int>, "max_new_per_tick": <int|null>, "min_position_size": <number>, "min_candidate_score": <int>, "industry_limit": <int>, "quality_min": <int>, "flow_size_mult": <float>, "char_bonus": <float>, "peer_bonus": <int>, "note": "<조정 사유 한 줄>"},
+{"params": {"aggression_bias": <float>, "base_position_mult": <float>, "vix_floor": <float>, "vix_ceiling": <float>, "sector_limit": <int>, "max_positions": <int>, "min_cash_pct": <float|null>, "cap_min_mid": <int>, "cap_min_small": <int>, "max_new_per_tick": <int|null>, "min_position_size": <number>, "min_candidate_score": <int>, "industry_limit": <int>, "quality_min": <int>, "flow_size_mult": <float>, "char_bonus": <float>, "peer_bonus": <int>, "weekly_layer": <0|1>, "wbb_dip_bonus": <float>, "wbb_hot_penalty": <float>, "core_track": <0|1>, "core_wbb_max_pct": <number>, "core_ma60_min_pct": <number>, "core_rel_min_pct": <number>, "core_quality_min": <int>, "core_size_mult": <float>, "core_max_positions": <int>, "core_catastrophe_stop_pct": <number>, "core_target_mult": <float>, "event_half_days": <int>, "event_half_mult": <float>, "note": "<조정 사유 한 줄>"},
  "alloc": {"sector_tilt": {"<섹터>": <float>}, "industry_tilt": {"<업종>": <float>}, "focus_tickers": ["<TICKER>"], "avoid_tickers": ["<TICKER>"], "exit_tickers": ["<청산할 보유종목>"], "exit_min_hold_days": 5, "rotate_min_pnl": 0, "rotate_near_target_pct": 5}}
 \`\`\`
 바꿀 게 없으면 현재 값 그대로 넣어라. 리포트가 비었거나 결정 불가면 {"params":{}}만 출력해라.

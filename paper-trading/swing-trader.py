@@ -1670,6 +1670,78 @@ def fetch_long_closes(ticker):
 
 
 
+# ── 지수 기준가(벤치마크) 날짜 정합 (2026-11-30) ─────────────────────────────
+# 사고: 첫 실행이 UTC 새벽(美 장 개장 전)이면 '가격'은 직전 거래일 종가인데 '날짜'는 오늘(UTC)로
+# 기록돼 기준가가 하루 밀렸다. 실측: SPY 기준가 741.75(=06-12 종가)에 날짜 06-15 → SPY -3.51%가
+# -1.41%로 표시되어 초과수익이 1.8%p 과소 보고됐다. 날짜가 붙은 종가로 기록하고 자기치유한다.
+_INDEX_HIST = {}
+_INDEX_HIST_PATH = os.path.expanduser("~/.hermes/scripts/.index_hist_cache.json")
+
+
+def _index_hist(ticker):
+    """지수 일봉 (날짜 문자열 + 종가), range=2y. 하루 1회 디스크 캐시(.index_hist_cache.json)."""
+    key = str(ticker).upper()
+    if key in _INDEX_HIST:
+        return _INDEX_HIST[key]
+    day_s = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    try:
+        with open(_INDEX_HIST_PATH) as f:
+            disk = json.load(f)
+    except Exception:
+        disk = {}
+    ent = disk.get(key)
+    if ent and ent.get("fetched") == day_s and ent.get("d"):
+        _INDEX_HIST[key] = ent
+        return ent
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{key}?interval=1d&range=2y"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read())
+        res = data["chart"]["result"][0]
+        ts = res.get("timestamp") or []
+        closes = (res["indicators"]["quote"][0].get("close") or [])
+        d, c = [], []
+        for i, t in enumerate(ts):
+            v = closes[i] if i < len(closes) else None
+            if v is None:
+                continue
+            d.append(datetime.datetime.utcfromtimestamp(t).strftime("%Y-%m-%d"))
+            c.append(round(float(v), 2))
+        if not d:
+            raise ValueError("지수 일봉 비어있음")
+    except Exception as e:
+        _soft("지수 일봉", e)
+        if ent:
+            _INDEX_HIST[key] = ent
+            return ent
+        return None
+    ent = {"fetched": day_s, "d": d, "c": c}
+    _INDEX_HIST[key] = ent
+    disk[key] = ent
+    try:
+        tmp = _INDEX_HIST_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(disk, f)
+        os.replace(tmp, _INDEX_HIST_PATH)
+    except Exception as e:
+        _soft("지수 캐시 저장", e)
+    return ent
+
+
+def index_close_on(ticker, day=None):
+    """day(YYYY-MM-DD) 이하 마지막 거래일의 (날짜, 종가). day 없으면 오늘까지."""
+    import bisect
+    h = _index_hist(ticker)
+    if not h or not h.get("d"):
+        return None, None
+    day = day or datetime.datetime.utcnow().strftime("%Y-%m-%d")
+    i = bisect.bisect_right(h["d"], day) - 1
+    if i < 0:
+        return None, None
+    return h["d"][i], h["c"][i]
+
+
 def earnings_in_days(ticker):
     """다음 실적일까지 남은 일수 (없으면 None). yfinance calendar 12시간 캐시."""
     key = str(ticker).upper()
@@ -3308,37 +3380,31 @@ def main():
         # 실적 일정 정답지 (LLM 오독 방지 — 리포트에 직접 주입)
         _earn_ctx = _earnings_calendar_context()
         
-        # SPY benchmark tracking (set baseline on first run)
-        spy_price = ctx.get("S&P 500", {}).get("price")
-        if spy_price:
-            portfolio["spy_current_price"] = spy_price
-            if not portfolio.get("spy_baseline_price"):
-                portfolio["spy_baseline_price"] = spy_price
-                portfolio["spy_baseline_date"] = today
-        
-        # Nasdaq benchmark tracking
-        nasdaq_price = ctx.get("Nasdaq 100", {}).get("price")
-        if nasdaq_price:
-            portfolio["nasdaq_current_price"] = nasdaq_price
-            if not portfolio.get("nasdaq_baseline_price"):
-                portfolio["nasdaq_baseline_price"] = nasdaq_price
-                portfolio["nasdaq_baseline_date"] = today
-        
-        # Dow Jones benchmark tracking
-        dia_price = ctx.get("Dow Jones", {}).get("price")
-        if dia_price:
-            portfolio["dia_current_price"] = dia_price
-            if not portfolio.get("dia_baseline_price"):
-                portfolio["dia_baseline_price"] = dia_price
-                portfolio["dia_baseline_date"] = today
-        
-        # Russell 2000 benchmark tracking
-        iwm_price = ctx.get("Russell 2000", {}).get("price")
-        if iwm_price:
-            portfolio["iwm_current_price"] = iwm_price
-            if not portfolio.get("iwm_baseline_price"):
-                portfolio["iwm_baseline_price"] = iwm_price
-                portfolio["iwm_baseline_date"] = today
+        # ── 벤치마크 기준가: 날짜가 붙은 종가로 기록 + 자기치유 (2026-11-30) ──
+        # 모든 지수를 '포트 시작일(spy_baseline_date)' 종가 기준으로 정렬한다.
+        # 과거 사고: UTC 새벽 실행 시 가격=직전 거래일 종가인데 날짜=오늘로 기록 → 기준가 하루 밀림.
+        _anchor = portfolio.get("spy_baseline_date")
+        if not _anchor:
+            _d0, _c0 = index_close_on("SPY")
+            _anchor = _d0 or today
+        for _k, _name, _tk in (("spy", "S&P 500", "SPY"), ("nasdaq", "Nasdaq 100", "QQQ"),
+                               ("dia", "Dow Jones", "DIA"), ("iwm", "Russell 2000", "IWM")):
+            _px = ctx.get(_name, {}).get("price")
+            if _px:
+                portfolio[f"{_k}_current_price"] = _px
+            _bd, _bc = index_close_on(_tk, _anchor)
+            if _bc:
+                _old = portfolio.get(f"{_k}_baseline_price")
+                if _old and abs(float(_old) - float(_bc)) > 0.005:
+                    # 기준가가 어긋나 있던 경우 기록을 남긴다(리포트 ·_note 감사용)
+                    portfolio.setdefault("_baseline_fix", {})[_k] = {
+                        "date": portfolio.get(f"{_k}_baseline_date"), "old": _old, "new": _bc,
+                        "fixed_at": today}
+                portfolio[f"{_k}_baseline_price"] = round(float(_bc), 2)
+                portfolio[f"{_k}_baseline_date"] = _bd
+            elif _px and not portfolio.get(f"{_k}_baseline_price"):
+                portfolio[f"{_k}_baseline_price"] = _px
+                portfolio[f"{_k}_baseline_date"] = today
         
         # ── 판단용 컨텍스트 모드: 매매·전체 스캔·저장 없이 리포트만 출력하고 종료 ──
         if CONTEXT_ONLY:
