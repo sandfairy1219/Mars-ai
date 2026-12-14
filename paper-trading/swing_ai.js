@@ -26,6 +26,10 @@ const CLAMPS = {
   score_min: [1, 15],
   price_min: [0.5, 50],
   max_hold_days: [3, 60],
+  // 트레일링 스톱 (2026-11-30) — 시간초과 대체. AI 전용 노브.
+  trail_activate_pct: [0, 30],
+  trail_gap_pct: [0, 25],
+  time_exit_backstop_days: [30, 365],
   stop_mult: [0.5, 3.0],
   target_mult: [0.5, 5.0],
   base_position_mult: [0.3, 5.0],
@@ -100,6 +104,8 @@ const LLM_KNOBS = new Set([
   'core_quality_min', 'core_size_mult', 'core_max_positions',
   'core_catastrophe_stop_pct', 'core_target_mult',
   'event_half_days', 'event_half_mult',
+  // 트레일링 스톱 (2026-11-30) — 가격 기반 청산. 시간초과는 백스톱으로만 남는다.
+  'trail_activate_pct', 'trail_gap_pct', 'time_exit_backstop_days',
 ]);
 // 브레이크(하루 변동 제한)는 주간학습과 소유권이 겹치는 노브에만 건다.
 // LLM 전용 배분 노브는 CLAMPS 범위 안에서 자유롭게 움직인다 (래칫 사고는 구조 파라미터에서 났다).
@@ -110,6 +116,7 @@ const NO_BRAKE = new Set(['sector_limit', 'max_positions', 'min_cash_pct', 'cap_
   'core_track', 'core_wbb_max_pct', 'core_ma60_min_pct', 'core_rel_min_pct',
   'core_quality_min', 'core_size_mult', 'core_max_positions',
   'core_catastrophe_stop_pct', 'core_target_mult',
+  'trail_activate_pct', 'trail_gap_pct', 'time_exit_backstop_days',
   'event_half_days', 'event_half_mult']);
 
 function apiKey() {
@@ -464,6 +471,7 @@ sp의 투자 철학을 코드로 옮긴 계층이다. 일봉 점수표는 '추�
   목록을 주면 그 목록으로 교체된다(빈 배열이면 전부 해제).
 · **회전 청산 신중 게이트 (4종, 전부 네가 조정)** — exit_tickers는 아래 게이트를 통과해야만 집행된다.
   · exit_min_hold_days (0~30, 기본 **5**) — 최소 보유일. 미달이면 보류.
+· trail_activate_pct (0~30, 기본 **6**) + trail_gap_pct (0~25, 기본 **8**) — 트레일링 스톱. 보유 종목이 고점 수익률 activate%를 넘긴 뒤 **고점 대비 gap% 되돌리면 청산**한다(가격 기반). 시간초과 청산은 폐지됐고 time_exit_backstop_days (30~365, 기본 **120**)가 최후 안전장치다. 승자를 '시간'이 아니라 '가격'이 자르게 할 것 — 넓히면 되돌림을 더 주고, 좁히면 빨리 잠근다.
   · rotate_min_pnl (−10~+10, 기본 **0**) — 이 수익률(%) 미만이면 보류. 즉 **손실 중엔 교체 청산 금지**.
   · rotate_near_target_pct (0~20, 기본 **5**) — 현재가가 목표가의 이 % 이내면 보류(**목표 도달 우선**).
   · rotate_require_full (기본 **true**) — 보유 슬롯에 여유가 있으면 보류(팔 필요 없이 신규 진입 가능 = 교체가 아님).

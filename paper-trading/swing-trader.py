@@ -41,6 +41,9 @@ def load_learned_params():
         return _LEARNED_PARAMS
     defaults = {
         "score_min": 5, "price_min": 2.0, "max_hold_days": DEFAULT_MAX_HOLD_DAYS,
+        # 트레일링 스톱 (2026-11-30 sp 지시: 시간초과 → 가격 기반 청산)
+        # 활성 기준: 고점 수익률 ≥ trail_activate_pct, 청산: 고점 대비 trail_gap_pct 되돌림
+        "trail_activate_pct": 6.0, "trail_gap_pct": 8.0, "time_exit_backstop_days": 120,
         "stop_mult": 1.0, "target_mult": 1.0, "base_position_mult": 1.0,
         "aggression_bias": 0.0, "vix_floor": 15.0, "vix_ceiling": 30.0,
         "aggr_5d_bull": 3.0, "aggr_5d_bear": -3.0,
@@ -419,10 +422,12 @@ def performance_metrics(history):
     out["recent"] = _stats(hs[-20:]) if len(hs) >= 10 else None
     holds = [h.get("days_held") for h in hs if isinstance(h.get("days_held"), (int, float))]
     out["avg_hold_days"] = round(sum(holds) / len(holds), 1) if holds else None
-    reasons = {"시간초과": 0, "목표": 0, "스톱": 0, "기타": 0}
+    reasons = {"시간초과": 0, "트레일": 0, "목표": 0, "스톱": 0, "기타": 0}
     for h in hs:
         r = h.get("exit_reason", "") or ""
-        if "시간 초과" in r:
+        if "트레일" in r:
+            reasons["트레일"] += 1
+        elif "시간" in r:
             reasons["시간초과"] += 1
         elif "목표" in r:
             reasons["목표"] += 1
@@ -2309,15 +2314,30 @@ def update_positions(portfolio, today):
         exit_reason = None
         _sa, _hd = ai_pos_tuning(pos["ticker"])          # AI 종목별 조정
         _stop = effective_stop(pos, _sa)
-        _hold = _hd if _hd is not None else params().get("max_hold_days", DEFAULT_MAX_HOLD_DAYS)
+        _P = params()
+        # ── 트레일링 스톱 (가격 기반 청산 — 시간초과 대체) ──
+        try:
+            _act = float(_P.get("trail_activate_pct", 6.0))
+            _gap = float(_P.get("trail_gap_pct", 8.0))
+        except (TypeError, ValueError):
+            _act, _gap = 6.0, 8.0
+        _pk = max(float(pos.get("peak_price") or pos["entry_price"]), float(current))
+        pos["peak_price"] = round(_pk, 2)
+        _peak_ret = (_pk / pos["entry_price"] - 1) * 100
+        _trail_px = round(_pk * (1 - _gap / 100.0), 2) if (_gap > 0 and _peak_ret >= _act) else None
+        _bs = _P.get("time_exit_backstop_days", 120)
+        _hold = _hd if _hd is not None else _bs
         if current <= _stop:
             _adj_note = "" if abs(_sa - 1.0) < 1e-9 else f" · AI스톱×{_sa:g}"
             exit_reason = f"스톱 이탈 (${current:.2f} ≤ ${_stop:.2f}{_adj_note})"
         elif current >= pos["target_price"]:
             exit_reason = f"목표 도달 (${current:.2f} ≥ ${pos['target_price']:.2f})"
+        elif _trail_px is not None and current <= _trail_px:
+            exit_reason = (f"트레일 이탈 (${current:.2f} ≤ ${_trail_px:.2f}"
+                           f" · 고점 ${_pk:.2f} {_peak_ret:+.1f}%에서 -{_gap:g}%)")
         elif days_held >= _hold and not pos.get("long_term"):
             _h_note = "" if _hd is None else " · AI지정"
-            exit_reason = f"시간 초과 ({days_held}일 보유 ≥ {_hold}일{_h_note})"
+            exit_reason = f"시간 백스톱 ({days_held}일 보유 ≥ {_hold}일{_h_note})"
         
         if exit_reason:
             _fill = _slip(current, False, slip_bps_for(pos["ticker"]))   # 유동성 구간별 매도 슬리피지
@@ -2952,7 +2972,7 @@ def build_message(scan_type, ctx, summary, positions, watchlist, closed, entered
     P = params()
     lines.append(f"• 보유 종목: {summary['open_count']}/{int(P.get('max_positions', MAX_POSITIONS))}")
     _src = "AI 당일" if _AI_OVERRIDE_KEYS else "주간학습"
-    lines.append(f"• 🧠 **학습 파라미터** (출처 {_src}): score≥{P['score_min']} | hold≤{P['max_hold_days']}일 | stop×{P['stop_mult']:.2f} | tgt×{P['target_mult']:.2f} | bias {P['aggression_bias']:+.2f} | 최소가 ${P['price_min']:.2f}")
+    lines.append(f"• 🧠 **학습 파라미터** (출처 {_src}): score≥{P['score_min']} | 트레일 +{P.get('trail_activate_pct', 6):g}%/-{P.get('trail_gap_pct', 8):g}% · 백스톱 {P.get('time_exit_backstop_days', 120)}일 | stop×{P['stop_mult']:.2f} | tgt×{P['target_mult']:.2f} | bias {P['aggression_bias']:+.2f} | 최소가 ${P['price_min']:.2f}")
     _alloc = load_ai_alloc()
     if _alloc:
         _bits = []
@@ -3075,7 +3095,8 @@ def build_message(scan_type, ctx, summary, positions, watchlist, closed, entered
         for _h in (history or []):
             _r = _h.get("exit_reason") or ""
             _k = ("AI배분청산" if ("섹터 전환" in _r or "AI 배분" in _r) else
-                  "시간초과" if "시간 초과" in _r else "스톱" if "스톱" in _r else
+                  "트레일" if "트레일" in _r else "시간백스톱" if "시간" in _r else
+                  "스톱" if "스톱" in _r else
                   "목표" if "목표" in _r else "로테이션" if "로테이션" in _r else "기타")
             _n, _p = _by.get(_k, (0, 0.0))
             _by[_k] = (_n + 1, _p + (_h.get("pnl") or 0))
